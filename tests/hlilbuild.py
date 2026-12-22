@@ -81,5 +81,16 @@ def call(func: bn.Function, name: str, params: List[Any], bv: Optional[bn.Binary
     return bn.HighLevelILCall(func.hlil, dest, params, address)
 
 
+def import_call(func: bn.Function, name: str, params: List[Any], bv: bn.BinaryView, address: int = 0,
+                slot_address: int = 0x9800, extern: bool = False) -> bn.HighLevelILCall:
+    """A call through an import slot (HLIL_IMPORT, or HLIL_EXTERN_PTR with ``extern``), as a PE driver's API call."""
+    bv.define_symbol(slot_address, name)
+    if extern:
+        dest = bn.HighLevelILExternPtr(func.hlil, slot_address, 0, 8, address)
+    else:
+        dest = bn.HighLevelILImport(func.hlil, slot_address, 8, address)
+    return bn.HighLevelILCall(func.hlil, dest, params, address)
+
+
 def set_root(func: bn.Function, root: Any) -> None:
     func.hlil.root = root

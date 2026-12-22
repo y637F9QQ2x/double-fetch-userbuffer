@@ -23,10 +23,21 @@ def _rank_label(value: int) -> str:
     return "non-user base (likely safe)"
 
 
+def _plain(text: str) -> str:
+    """``text`` with every control or other non-printable character (newlines included) made a space."""
+    return "".join(char if char.isprintable() else " " for char in text)
+
+
 def _node(value: object) -> str:
+    """A caller-supplied node, base or kind token on one line (no embedded newline can forge a line)."""
     if isinstance(value, int) and not isinstance(value, bool):
         return f"{value:#x}"
-    return str(value)
+    return _plain(str(value))
+
+
+def _cell(value: object) -> str:
+    """A token safe inside a Markdown table cell and a backtick span (no ``|``, backtick or newline)."""
+    return _node(value).replace("`", "'").replace("|", "\\|")
 
 
 def _offset(value: int) -> str:
@@ -46,7 +57,7 @@ def _finding_line(index: int, finding: Finding) -> str:
     carrier_text = carrier.name if carrier.name != "unknown" else "unknown carrier"
     return (f"{index}. base {_node(finding.base)}{_offset(finding.offset)}: "
             f"validate load {_node(finding.validate_node)}, re-read {_node(finding.use_node)} "
-            f"feeds {finding.sink_kind} sink {_node(finding.sink_node)}; "
+            f"feeds {_node(finding.sink_kind)} sink {_node(finding.sink_node)}; "
             f"guard on {_node(finding.guard_on_node)}; origin {finding.origin}; carrier {carrier_text}")
 
 
@@ -85,9 +96,9 @@ def markdown_report(result: FindResult, function_name: str = "") -> str:
     for index, finding in enumerate(result.findings, 1):
         carrier = finding.carrier.name if finding.carrier.name != "unknown" else "unknown"
         out.append(
-            f"| {index} | `{_node(finding.base)}`{_offset(finding.offset)} | `{_node(finding.validate_node)}` | "
-            f"`{_node(finding.use_node)}` | {finding.sink_kind} `{_node(finding.sink_node)}` | "
-            f"`{_node(finding.guard_on_node)}` | {finding.origin} | {carrier} | "
+            f"| {index} | `{_cell(finding.base)}`{_offset(finding.offset)} | `{_cell(finding.validate_node)}` | "
+            f"`{_cell(finding.use_node)}` | {_cell(finding.sink_kind)} `{_cell(finding.sink_node)}` | "
+            f"`{_cell(finding.guard_on_node)}` | {finding.origin} | {carrier} | "
             f"{_rank_label(finding.rank)} |"
         )
     out.append("")

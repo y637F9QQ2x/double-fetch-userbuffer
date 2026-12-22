@@ -176,6 +176,13 @@ def _hashable_base(value: Any, where: str, limits: Limits) -> Any:
     return _check_node(value, where, limits)
 
 
+def _key_text(value: Any) -> str:
+    """A bounded label for an already-validated key (hex for an int: never the base-10 digit limit)."""
+    if isinstance(value, int):
+        return hex(value)
+    return repr(value)
+
+
 def parse_function(data: Any, limits: Limits = LIMITS) -> FunctionFacts:
     """Validate a supplied function record and return bounded :class:`FunctionFacts`.
 
@@ -264,8 +271,10 @@ def parse_function(data: Any, limits: Limits = LIMITS) -> FunctionFacts:
     if len(origin) > limits.max_origin_entries:
         raise ParseError(f"more than {limits.max_origin_entries} base_origin entries", "base_origin")
     for base, raw in origin.items():
-        where = f"base_origin[{base!r}]"
-        key = _hashable_base(base, where, limits)
+        # Validate the key before formatting it, and format it with _key_text: repr() of a wide
+        # int key raises a plain ValueError (the int-to-str digit limit) instead of ParseError.
+        key = _hashable_base(base, "base_origin key", limits)
+        where = f"base_origin[{_key_text(key)}]"
         value, carrier = _origin_value(raw, where, limits)
         facts.origin[key] = value
         if carrier is not None:
@@ -275,8 +284,8 @@ def parse_function(data: Any, limits: Limits = LIMITS) -> FunctionFacts:
     if len(carriers) > limits.max_origin_entries:
         raise ParseError(f"more than {limits.max_origin_entries} carrier entries", "carriers")
     for base, raw in carriers.items():
-        where = f"carriers[{base!r}]"
-        key = _hashable_base(base, where, limits)
+        key = _hashable_base(base, "carriers key", limits)
+        where = f"carriers[{_key_text(key)}]"
         if not isinstance(raw, str):
             raise ParseError("each carrier must be a string", where)
         facts.carriers[key] = raw.strip().lower()[: limits.max_token_length]

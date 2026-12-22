@@ -26,6 +26,7 @@ the analysis hang or exhaust memory.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .addrid import AddressModel, build_address_model
@@ -82,50 +83,47 @@ class FindResult:
             self.notes = []
 
 
-def _origin_of(facts: FunctionFacts, model: AddressModel, accesses: List[MemAccess],
-               canonical_base: Any) -> str:
-    """The origin of an address class: ``user`` wins, then ``kernel``, then ``unknown``.
+#: Origin precedence when several spellings of one base disagree (read-only).
+_ORIGIN_ORDER = MappingProxyType({"unknown": 0, "kernel": 1, "user": 2})
 
-    The caller may key ``base_origin`` by any base spelling in the class; each is
-    checked, and the canonical base id is checked too.
+
+def _origins_by_class(facts: FunctionFacts, model: AddressModel) -> Dict[Any, str]:
+    """``base_origin`` re-keyed by canonical base: ``user`` wins, then ``kernel``, then ``unknown``.
+
+    The caller may key ``base_origin`` by any base spelling in the class (an
+    access base, the elected root, or any other value unioned into the class);
+    every key is canonicalized, so each spelling is consulted.
     """
-    seen = set()
-    bases = [canonical_base] + [access.base for access in accesses]
-    best = "unknown"
-    for base in bases:
-        if base in seen:
-            continue
-        seen.add(base)
-        origin = facts.origin.get(base)
-        if origin is None and base != canonical_base:
-            origin = facts.origin.get(model.canonical_base(base))
-        if origin == "user":
-            return "user"
-        if origin == "kernel" and best == "unknown":
-            best = "kernel"
-    return best
+    origins: Dict[Any, str] = {}
+    for base, origin in facts.origin.items():
+        root = model.canonical_base(base)
+        previous = origins.get(root)
+        if previous is None or _ORIGIN_ORDER.get(origin, 0) > _ORIGIN_ORDER.get(previous, 0):
+            origins[root] = origin
+    return origins
 
 
-def _carrier_of(facts: FunctionFacts, model: AddressModel, accesses: List[MemAccess],
-                canonical_base: Any) -> Carrier:
-    """The carrier tag for an address class, preferring a user-mutable one when several are recorded."""
-    best: Optional[Carrier] = None
-    seen = set()
-    for base in [canonical_base] + [access.base for access in accesses]:
-        if base in seen:
-            continue
-        seen.add(base)
-        tag = facts.carriers.get(base)
-        if tag is None and base != canonical_base:
-            tag = facts.carriers.get(model.canonical_base(base))
-        if tag is None:
-            continue
+def _carriers_by_class(facts: FunctionFacts, model: AddressModel) -> Dict[Any, Carrier]:
+    """``carriers`` re-keyed by canonical base, preferring a user-mutable carrier when several are recorded."""
+    carriers: Dict[Any, Carrier] = {}
+    for base, tag in facts.carriers.items():
+        root = model.canonical_base(base)
         carrier = classify_carrier(tag)
-        if best is None:
-            best = carrier
-        elif carrier.user_mutable is True and best.user_mutable is not True:
-            best = carrier
-    return best if best is not None else classify_carrier(None)
+        best = carriers.get(root)
+        if best is None or (carrier.user_mutable is True and best.user_mutable is not True):
+            carriers[root] = carrier
+    return carriers
+
+
+def _origin_of(origins: Dict[Any, str], canonical_base: Any) -> str:
+    """The origin of an address class (``unknown`` when no spelling of its base is classified)."""
+    return origins.get(canonical_base, "unknown")
+
+
+def _carrier_of(carriers: Dict[Any, Carrier], canonical_base: Any) -> Carrier:
+    """The carrier of an address class (the unknown carrier when none is recorded)."""
+    carrier = carriers.get(canonical_base)
+    return carrier if carrier is not None else classify_carrier(None)
 
 
 def _access_identity(model: AddressModel, classes: list) -> Tuple[Set[Any], Set[Any]]:
@@ -209,6 +207,8 @@ def find_double_fetches(facts: FunctionFacts, model: Optional[AddressModel] = No
     access_nodes, access_roots = _access_identity(model, classes)
     sinks = _sink_index(model, facts.sinks)
     guards, guard_index_capped = _guard_index(model, facts.guards, access_nodes, access_roots)
+    origins = _origins_by_class(facts, model)
+    carriers = _carriers_by_class(facts, model)
 
     # One bucket per rank band; each is capped as it fills, so peak memory is bounded by
     # RANK_BANDS * MAX_FINDINGS findings no matter how many pairs match.
@@ -226,8 +226,8 @@ def find_double_fetches(facts: FunctionFacts, model: Optional[AddressModel] = No
         if pairs_examined >= MAX_PAIRS_TOTAL:
             pairs_total_hit = True
             break
-        origin = _origin_of(facts, model, accesses, canonical_base)
-        carrier = _carrier_of(facts, model, accesses, canonical_base)
+        origin = _origin_of(origins, canonical_base)
+        carrier = _carrier_of(carriers, canonical_base)
         band = rank(origin, carrier)
         bucket = buckets[band]
         if len(bucket) >= MAX_FINDINGS:
@@ -236,7 +236,7 @@ def find_double_fetches(facts: FunctionFacts, model: Optional[AddressModel] = No
         pairs = _pairs(accesses)
         if len(pairs) >= MAX_PAIRS_PER_CLASS:
             pair_cap_hit = True
-        for validate, use in pairs:
+        for pair_index, (validate, use) in enumerate(pairs):
             if pairs_examined >= MAX_PAIRS_TOTAL:
                 pairs_total_hit = True
                 break
@@ -257,9 +257,12 @@ def find_double_fetches(facts: FunctionFacts, model: Optional[AddressModel] = No
                 carrier=carrier, rank=band,
             ))
             # A class has a single rank band, so once this band's bucket is full no later pair
-            # in the class can add; stop this class and record that one band is capped.
+            # in the class can add; stop this class and record that one band is capped.  Pairs
+            # left unexamined in this class may hold more findings, so the cap is reported.
             if len(bucket) >= MAX_FINDINGS:
                 full_bands += 1
+                if pair_index + 1 < len(pairs):
+                    findings_capped = True
                 break
 
     # Concatenate buckets most suspicious first; each is already in first-appearance order.

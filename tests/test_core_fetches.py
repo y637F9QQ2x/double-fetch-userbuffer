@@ -294,3 +294,70 @@ def test_connected_sink_through_a_defuse_chain_is_found():
     }
     result = find_double_fetches(parse_function(data))
     assert len(result.findings) == 1 and result.findings[0].sink_node == 55
+
+
+def test_findings_cap_within_a_single_class_is_reported(monkeypatch):
+    # One class only: the bucket fills on the first matching pair and the rest of the class is skipped;
+    # that skip must be reported (truncated + "at least" note), not silent.
+    monkeypatch.setattr(fetches, "MAX_FINDINGS", 1)
+    data = {
+        "ssa_defuse": [{"def": 10, "uses": [20]}],
+        "mem_accesses": [{"node": 10, "base": "a", "offset": 0}, {"node": 30, "base": "a", "offset": 0},
+                         {"node": 50, "base": "a", "offset": 0}],
+        "guards": [{"on_node": 20, "dominates": [30, 50]}],
+        "sinks": [{"node": 30}, {"node": 50}],
+        "base_origin": {"a": "user"},
+        "carriers": {"a": "mdl"},
+    }
+    result = find_double_fetches(parse_function(data))
+    assert len(result.findings) == 1
+    assert result.truncated
+    assert any(note.startswith("at least 1 double-fetch triples") for note in result.notes)
+
+
+def test_findings_cap_reached_on_the_last_pair_is_not_reported(monkeypatch):
+    # The bucket fills exactly on the class's last pair: nothing was skipped, so no cap note.
+    monkeypatch.setattr(fetches, "MAX_FINDINGS", 1)
+    data = _cve_shape()
+    data["mem_accesses"] = [{"node": 30, "base": "relname", "offset": 0},
+                            {"node": 10, "base": "relname", "offset": 0}]
+    result = find_double_fetches(parse_function(data))
+    assert len(result.findings) == 1
+    assert not result.truncated and result.notes == []
+
+
+def test_origin_keyed_on_a_non_root_non_access_spelling_is_used():
+    # p0 is elected root (union by size), q is a child; the reads use base p1.  Origin and carrier are
+    # keyed only on q, which is neither the root nor an access base.
+    data = {
+        "ssa_defuse": [{"def": "p0", "uses": ["p1"]}, {"def": "q", "uses": ["p1"]},
+                       {"def": 10, "uses": [20]}, {"def": 30, "uses": [40]}],
+        "mem_accesses": [{"node": 10, "base": "p1", "offset": 0}, {"node": 30, "base": "p1", "offset": 0}],
+        "guards": [{"on_node": 20, "dominates": [30, 40]}],
+        "sinks": [{"node": 40, "kind": "open"}],
+        "base_origin": {"q": "user"},
+        "carriers": {"q": "mdl"},
+    }
+    facts = parse_function(data)
+    from double_fetch_userbuffer.core.addrid import build_address_model
+    model = build_address_model(facts)
+    assert model.root("q") == model.root("p1") and model.root("p1") != "q"
+    result = find_double_fetches(facts, model)
+    assert len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.origin == "user" and finding.carrier.name == "mdl-mapped"
+    assert finding.rank == 3 and finding.user_mapped
+
+
+def test_origin_rekeying_prefers_user_over_kernel_and_a_user_mutable_carrier():
+    data = {
+        "ssa_defuse": [{"def": "p0", "uses": ["p1", "k", "q"]}, {"def": 10, "uses": [20]}, {"def": 30, "uses": [40]}],
+        "mem_accesses": [{"node": 10, "base": "p1", "offset": 0}, {"node": 30, "base": "p1", "offset": 0}],
+        "guards": [{"on_node": 20, "dominates": [30, 40]}],
+        "sinks": [{"node": 40, "kind": "open"}],
+        "base_origin": {"k": "kernel", "q": "user", "p0": "unknown"},
+        "carriers": {"k": "private", "q": "alpc"},
+    }
+    result = _find(data)
+    assert result.findings[0].origin == "user"
+    assert result.findings[0].carrier.user_mutable is True

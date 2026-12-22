@@ -1,8 +1,8 @@
 """Plugin registration (settings and commands) and the command implementations.
 
 ``register`` is idempotent; the package entry point calls it once when Binary
-Ninja loads the plugin.  The scan of a whole view runs as a cancellable
-background task; a single function is analyzed inline.
+Ninja loads the plugin.  Both the scan of a whole view and the analysis of a
+single function run as cancellable background tasks, off the UI thread.
 """
 
 from __future__ import annotations
@@ -102,13 +102,13 @@ def _report(bv: Any, title: str, result: FindResult, name: str) -> None:
     adapter.show_report(bv, title, markdown, plaintext)
 
 
-def cmd_this_function(bv: Any, func: Any) -> Optional[FindResult]:
-    """Analyze the current function and show its double-fetch report."""
-    if func is None:
-        _notify("No function here to analyze.", level="warn")
-        return None
+def _analyze_this_function(bv: Any, func: Any, cancelled: Callable[[], bool]) -> Optional[FindResult]:
+    """Analyze ``func`` and show its double-fetch report (runs on a background thread)."""
     user_only = _read_bool("userBuffersOnly")
     result = adapter.analyze_hlil_function(bv, func)
+    if cancelled():
+        adapter.log("warn", "analysis cancelled")
+        return None
     name = adapter.function_label(func)
     kept = _kept(result, user_only)
     filtered = FindResult(findings=kept, truncated=result.truncated, address_classes=result.address_classes,
@@ -123,6 +123,38 @@ def cmd_this_function(bv: Any, func: Any) -> Optional[FindResult]:
     if _ui():
         _report(bv, f"{TITLE}: {name}", filtered, name)
     return filtered
+
+
+class _FunctionTask(BackgroundTaskThread):
+    """Analyze one function off the UI thread (High Level IL generation and the walk can be slow)."""
+
+    def __init__(self, bv: Any, func: Any) -> None:
+        super().__init__(f"{TITLE}: analyzing {adapter.function_label(func)}", True)
+        self.bv = bv
+        self.func = func
+        self.result: Optional[FindResult] = None
+
+    def run(self) -> None:
+        try:
+            self.result = _analyze_this_function(self.bv, self.func, lambda: bool(self.cancelled))
+        except Exception:
+            adapter.log("error", f"analysis failed:\n{traceback.format_exc()}")
+            if _ui():
+                adapter.show_message(TITLE, "The analysis failed; the details are in the log.", error=True)
+
+
+def cmd_this_function(bv: Any, func: Any) -> Optional[FindResult]:
+    """Analyze the current function in a cancellable background task and show its double-fetch report.
+
+    Returns the filtered result when the task has already finished on return (a
+    synchronous host), else None; the report is shown when the task completes.
+    """
+    if func is None:
+        _notify("No function here to analyze.", level="warn")
+        return None
+    task = _FunctionTask(bv, func)
+    task.start()
+    return task.result
 
 
 class _ScanTask(BackgroundTaskThread):
@@ -147,22 +179,32 @@ class _ScanTask(BackgroundTaskThread):
         limit = _read_int("maxFunctions")
         functions = list(getattr(self.bv, "functions", None) or [])
         analyzed = 0
+        failed = 0
+        no_hlil = 0
         hits: List[Tuple[str, FindResult]] = []
         total_findings = 0
+        notes: List[str] = []
         for index, func in enumerate(functions):
             if self.cancelled:
                 adapter.log("warn", "scan cancelled")
                 return
             if analyzed >= limit:
-                adapter.log("warn", f"scan stopped at the function cap ({limit}); at least {len(functions)} "
-                                    f"functions exist")
+                note = (f"stopped at the function cap ({limit}): {analyzed} of {len(functions)} functions scanned, "
+                        f"{len(functions) - analyzed} not scanned")
+                adapter.log("warn", f"scan {note}")
+                notes.append(note)
                 break
             analyzed += 1
             if index % 64 == 0:
                 self.progress = f"{TITLE}: {index}/{len(functions)} functions"
             try:
+                if getattr(func, "hlil", None) is None:
+                    no_hlil += 1
+                    adapter.log("debug", f"no High Level IL for {adapter.function_label(func)}")
+                    continue
                 result = adapter.analyze_hlil_function(self.bv, func)
             except Exception as exc:
+                failed += 1
                 adapter.log("debug", f"could not analyze {adapter.function_label(func)}: {exc}")
                 continue
             kept = _kept(result, user_only)
@@ -171,26 +213,40 @@ class _ScanTask(BackgroundTaskThread):
                 hits.append((name, FindResult(findings=kept, truncated=result.truncated,
                                               address_classes=result.address_classes, notes=list(result.notes or []))))
                 total_findings += len(kept)
+        if failed:
+            notes.append(f"{failed} function(s) could not be analyzed (details in the debug log)")
+        if no_hlil:
+            notes.append(f"{no_hlil} function(s) had no High Level IL and were not analyzed")
+        if failed or no_hlil:
+            adapter.log("warn", f"scan: {failed} function(s) could not be analyzed; {no_hlil} had no High Level IL")
         self.results = hits
-        self._present(hits, analyzed, total_findings)
+        self._present(hits, analyzed, total_findings, notes)
         self.completed = True
 
-    def _present(self, hits: List[Tuple[str, FindResult]], analyzed: int, total: int) -> None:
+    def _present(self, hits: List[Tuple[str, FindResult]], analyzed: int, total: int,
+                 notes: Optional[List[str]] = None) -> None:
+        notes = notes or []
         if not hits:
-            _notify(f"No user-buffer double fetch found across {analyzed} function(s).")
+            _notify(" ".join([f"No user-buffer double fetch found across {analyzed} function(s)."]
+                             + [f"Note: {note}." for note in notes]))
             return
         adapter.log("info", f"{total} double-fetch triple(s) across {len(hits)} function(s) of {analyzed} scanned")
         if not _ui():
+            for note in notes:
+                adapter.log("info", f"scan note: {note}")
             for name, result in hits:
                 adapter.log("info", text_report(result, name))
             return
         parts: List[str] = [f"# {TITLE}", "", f"**{total}** double-fetch triple(s) in **{len(hits)}** of "
                             f"{analyzed} function(s) scanned.", ""]
+        if notes:
+            parts.extend(f"- note: {note}" for note in notes)
+            parts.append("")
         for name, result in hits:
             parts.append(markdown_report(result, name))
             parts.append("")
         self.bv.show_markdown_report(f"{TITLE}: scan", "\n".join(parts), "\n\n".join(
-            text_report(result, name) for name, result in hits))
+            [f"note: {note}" for note in notes] + [text_report(result, name) for name, result in hits]))
 
 
 def cmd_scan_view(bv: Any) -> Optional[_ScanTask]:

@@ -151,3 +151,24 @@ def test_too_many_origin_entries_raise():
         parse_function({"base_origin": {"a": "user", "b": "kernel"}}, limits)
     with pytest.raises(ParseError):
         parse_function({"carriers": {"a": "mdl", "b": "alpc"}}, limits)
+
+
+def test_huge_int_and_long_string_keys_raise_parse_error_not_value_error():
+    for section in ("base_origin", "carriers"):
+        for key in (1 << 20000, 1 << 16384, -(1 << 20000), "k" * 100_000):
+            with pytest.raises(ParseError):
+                parse_function({section: {key: "user" if section == "base_origin" else "mdl"}})
+
+
+def test_wide_but_allowed_int_key_with_a_bad_value_raises_parse_error():
+    # 15000 bits passes the width guard but is past the base-10 repr digit limit; the error path must
+    # still format the key without raising a plain ValueError.
+    key = 1 << 15000
+    with pytest.raises(ParseError) as info:
+        parse_function({"base_origin": {key: "sideways"}})
+    assert info.value.where.startswith("base_origin[0x")
+    with pytest.raises(ParseError) as info:
+        parse_function({"carriers": {key: 5}})
+    assert info.value.where.startswith("carriers[0x")
+    facts = parse_function({"base_origin": {key: "user"}, "carriers": {key: "mdl"}})
+    assert facts.origin[key] == "user" and facts.carriers[key] == "mdl"

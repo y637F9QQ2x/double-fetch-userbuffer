@@ -67,26 +67,27 @@ Settings are under `Settings > User-Buffer Double-Fetch Finder`:
 
 ## Prior art
 
-The double-fetch bug class is well researched; this plugin occupies the unoccupied niche of a static
-detector that runs on a compiled Windows binary inside a reverse-engineering framework and keys the
-same-address re-read to a dominating guard, a classified sink, and a user-mapped carrier.
+The double-fetch bug class is well researched. This plugin is a static detector for compiled Windows
+binaries inside Binary Ninja that keys a same-address re-read to a dominating guard, a classified
+sink, and a user-mapped carrier.
 
 - Bochspwn and Bochspwn Reloaded, Google Project Zero (Mateusz Jurczyk and Gynvael Coldwind),
   Apache-2.0, https://github.com/googleprojectzero/bochspwn and
   https://github.com/googleprojectzero/bochspwn-reloaded: full-system instrumentation that finds
-  kernel double fetches and races dynamically by logging memory accesses. This plugin is static and
-  runs on code the dynamic tools never execute.
+  kernel double fetches and races dynamically by logging memory accesses. This plugin adds a static
+  check over a function's High Level IL.
 - Static source and LLVM-IR double-fetch detectors on the Linux kernel: Wang et al. (USENIX Security
   2017), DEADLINE (Meng Xu et al., IEEE S&P 2018), Dr. Checker (Machiry et al., USENIX Security 2017),
-  and KERAT (USENIX Security 2026). These analyze source or compiler IR, not a compiled Windows binary.
+  and KERAT (USENIX Security 2026). These analyze source or compiler IR. This plugin works on a
+  compiled Windows binary.
 - Driver Triage (MIT, https://github.com/y637F9QQ2x/driver-triage) recovers WDM and KMDF dispatch and
-  IOCTL codes and flags IOCTL buffer risks. It flags that a user pointer is read; it does not identify
-  a second read of the same address, a dominating guard, a classified sink, or the carrier taxonomy.
+  IOCTL codes and flags IOCTL buffer risks. This plugin adds a check for a second read of the same
+  address, keyed to a dominating guard, a classified sink, and the carrier taxonomy.
 - Dataflow Labels (MIT, https://github.com/y637F9QQ2x/dataflow-labels) propagates user-defined taint
-  over Medium Level IL SSA; it does not model a validate-then-use double fetch.
+  over Medium Level IL SSA. This plugin adds a validate-then-use double-fetch check.
 - VulnFanatic (Martin Petran / Martyx00, Apache-2.0, https://github.com/Martyx00/VulnFanatic) is a
-  general vulnerability-research assistant that rule-tags potentially vulnerable calls; it does not
-  model a same-address double fetch.
+  general vulnerability-research assistant that rule-tags potentially vulnerable calls. This plugin
+  adds a static same-address re-read check keyed to a dominating guard and a classified sink.
 
 No code from these projects is used; this implementation follows the public specifications, the
 CVE-2025-55680 analyses, and the double-fetch literature cited above. This project is not affiliated

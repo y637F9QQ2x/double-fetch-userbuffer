@@ -65,6 +65,8 @@ class HighLevelILOperation(enum.IntEnum):
     HLIL_ADDRESS_OF = 27
     HLIL_CONST = 30
     HLIL_CONST_PTR = 32
+    HLIL_EXTERN_PTR = 33
+    HLIL_IMPORT = 35
     HLIL_ADD = 36
     HLIL_SX = 63
     HLIL_ZX = 64
@@ -424,6 +426,25 @@ class HighLevelILConst(HighLevelILInstruction):
 
 class HighLevelILConstPtr(HighLevelILConst):
     operation = HighLevelILOperation.HLIL_CONST_PTR
+
+
+class HighLevelILImport(HighLevelILConst):
+    """An import-slot reference (``constant`` is the slot address), the call target of an imported routine."""
+
+    operation = HighLevelILOperation.HLIL_IMPORT
+
+
+class HighLevelILExternPtr(HighLevelILConst):
+    operation = HighLevelILOperation.HLIL_EXTERN_PTR
+
+    def __init__(self, function: HighLevelILFunction, constant: int, offset: int = 0, size: int = 8,
+                 address: int = 0) -> None:
+        super().__init__(function, constant, size, address)
+        self.offset = offset
+
+    @property
+    def detailed_operands(self) -> List[Tuple[str, Any, str]]:
+        return [("constant", self.constant, "int"), ("offset", self.offset, "int")]
 
 
 class HighLevelILVar(HighLevelILInstruction):

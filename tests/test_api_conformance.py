@@ -100,6 +100,8 @@ SIGNATURES = [
     ("highlevelil.py", "HighLevelILFunction", "instructions", []),
     ("highlevelil.py", "HighLevelILFunction", "source_function", []),
     ("highlevelil.py", "HighLevelILConst", "constant", []),
+    ("highlevelil.py", "HighLevelILImport", "constant", []),
+    ("highlevelil.py", "HighLevelILExternPtr", "constant", []),
     ("highlevelil.py", "HighLevelILVar", "var", []),
     ("highlevelil.py", "HighLevelILUnaryBase", "src", []),
     ("highlevelil.py", "HighLevelILBinaryBase", "left", []),
@@ -241,6 +243,13 @@ def test_hlil_operation_names_used_by_the_adapter_exist():
     used = {node.attr for node in ast.walk(module_tree)
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "_OP"}
     assert used and used <= set(real), sorted(used - set(real))
+
+
+def test_import_call_target_operations_exist_with_the_fake_values():
+    # An imported routine's call target is HLIL_IMPORT (or HLIL_EXTERN_PTR); the adapter resolves both.
+    real = _enum_values("enums.py", "HighLevelILOperation")
+    for name in ("HLIL_IMPORT", "HLIL_EXTERN_PTR"):
+        assert real.get(name) == getattr(fake.HighLevelILOperation, name).value, name
 
 
 MIN_COPIED_TEXT = 24

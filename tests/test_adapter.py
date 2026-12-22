@@ -136,3 +136,119 @@ def test_show_message_maps_icons(bn):
     adapter.show_message("t", "info")
     icons = [icon for _, _, _, icon in bn.MESSAGES]
     assert bn.MessageBoxIcon.ErrorIcon in icons and bn.MessageBoxIcon.WarningIcon in icons
+
+
+# -- import call targets (HLIL_IMPORT / HLIL_EXTERN_PTR) --------------------------------------
+
+
+def _import_shape(extern=False, open_name="FltCreateFileEx2", map_name="MmMapLockedPagesSpecifyCache"):
+    """The CVE shape, but both kernel APIs are called through import slots as in a real PE driver."""
+    bv = H.view()
+    func = H.function(bv)
+    hl = func.hlil
+    rel_init = H.import_call(func, map_name, [H.var(func, "mdl")], bv, slot_address=0x9800, extern=extern)
+    rel_def = bn.HighLevelILVarInit(hl, bn.Variable("rel"), rel_init)
+    l1 = H.deref_field(func, H.var(func, "rel"), 0, size=2)
+    guard = H.if_(func, H.cmp_e(func, l1, H.const(func, 0x5C, 2)),
+                  true=H.block(func, [
+                      H.import_call(func, open_name, [H.deref_field(func, H.var(func, "rel"), 0, size=2)], bv,
+                                    slot_address=0x9808, extern=extern),
+                  ]))
+    H.set_root(func, H.block(func, [rel_def, guard]))
+    return bv, func
+
+
+@pytest.mark.parametrize("extern", [False, True])
+def test_import_call_targets_resolve_sinks_and_carriers(extern):
+    bv, func = _import_shape(extern=extern)
+    facts = adapter.facts_for_function(bv, func)
+    assert any(sink["kind"] == "open" for sink in facts["sinks"]), "an imported open call is a sink"
+    assert "mdl" in facts["carriers"].values(), "an imported MDL mapping call sets the carrier"
+    result = adapter.analyze_hlil_function(bv, func)
+    assert result.findings and result.findings[0].user_mapped and result.findings[0].rank == 3
+
+
+def test_import_slot_prefix_is_stripped():
+    bv, func = _import_shape(open_name="__imp_FltCreateFileEx2", map_name="__imp_MmMapLockedPagesSpecifyCache")
+    result = adapter.analyze_hlil_function(bv, func)
+    assert result.findings and result.findings[0].sink_kind == "open"
+    assert result.findings[0].carrier.name == "mdl-mapped"
+    assert adapter._sink_kind("__imp_exallocatepool2") == "length"
+    assert adapter._sink_kind("imp_memcpy") == "copy"
+    assert adapter._sink_kind("__imp__memmove@12") == "copy"
+
+
+# -- IL-walk caps reach the report ----------------------------------------------------------
+
+
+def _notes_of(result):
+    return " | ".join(result.notes or [])
+
+
+def test_node_cap_is_noted_in_the_result(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_NODES", 3)
+    bv, func = _cve_function()
+    result = adapter.analyze_hlil_function(bv, func)
+    assert result.truncated
+    assert "at least 3 IL nodes" in _notes_of(result)
+    assert any(level == "warn" and "node cap" in text for level, text, _ in bn.LOG)
+
+
+def test_depth_cap_is_noted_in_the_result(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_DEPTH", 2)
+    bv, func = _cve_function()
+    result = adapter.analyze_hlil_function(bv, func)
+    assert result.truncated
+    assert "deeper than 2 levels" in _notes_of(result)
+    assert any(level == "warn" and "deeper than" in text for level, text, _ in bn.LOG)
+
+
+def test_sink_fanout_cap_is_noted_in_the_result(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_FANOUT", 2)
+    bv = H.view()
+    func = H.function(bv)
+    args = [H.var(func, f"a{i}") for i in range(4)]
+    H.set_root(func, H.block(func, [H.call(func, "memcpy", args, bv=bv, callee_address=0xB000)]))
+    builder = adapter._Builder(bv, func)
+    record = builder.build()
+    assert len(record["sinks"]) == 2
+    result = adapter.analyze_hlil_function(bv, func)
+    assert result.truncated and "sink call's parameters" in _notes_of(result)
+    assert any(level == "warn" and "sink call" in text for level, text, _ in bn.LOG)
+
+
+def test_sink_fanout_at_the_cap_exactly_is_not_noted(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_FANOUT", 4)
+    bv = H.view()
+    func = H.function(bv)
+    args = [H.var(func, f"a{i}") for i in range(4)]
+    H.set_root(func, H.block(func, [H.call(func, "memcpy", args, bv=bv, callee_address=0xB000)]))
+    result = adapter.analyze_hlil_function(bv, func)
+    assert not result.truncated and result.notes == []
+
+
+def test_guard_fanout_cap_is_noted_in_the_result(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_FANOUT", 1)
+    bv = H.view()
+    func = H.function(bv)
+    condition = H.cmp_e(func, H.var(func, "x"), H.var(func, "y"))
+    H.set_root(func, H.block(func, [H.if_(func, condition, true=H.block(func, [H.var(func, "z")]))]))
+    result = adapter.analyze_hlil_function(bv, func)
+    assert result.truncated and "guard condition" in _notes_of(result)
+
+
+def test_dominated_cap_is_noted_in_the_result(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_NODES", 50)
+    bv = H.view()
+    func = H.function(bv)
+    true_branch = H.block(func, [H.var(func, f"t{i}") for i in range(30)])
+    false_branch = H.block(func, [H.var(func, f"f{i}") for i in range(30)])
+    H.set_root(func, H.if_(func, H.var(func, "c"), true=true_branch, false=false_branch))
+    result = adapter.analyze_hlil_function(bv, func)
+    assert result.truncated and "under one guard" in _notes_of(result)
+
+
+def test_uncapped_walk_adds_no_notes():
+    bv, func = _cve_function()
+    result = adapter.analyze_hlil_function(bv, func)
+    assert result.findings and not result.truncated and result.notes == []

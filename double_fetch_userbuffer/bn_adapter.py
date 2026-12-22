@@ -49,6 +49,9 @@ _LOADS = frozenset({_OP.HLIL_DEREF, _OP.HLIL_DEREF_FIELD})
 _FIELDS = frozenset({_OP.HLIL_STRUCT_FIELD, _OP.HLIL_DEREF_FIELD})
 _CASTS = frozenset({_OP.HLIL_ZX, _OP.HLIL_SX, _OP.HLIL_LOW_PART})
 _CONSTS = frozenset({_OP.HLIL_CONST, _OP.HLIL_CONST_PTR})
+#: Call-target nodes whose ``constant`` is the callee (or its import slot) address.  A call to an imported
+#: routine (ExAllocatePool2, FltCreateFileEx2, ...) in a PE driver has an HLIL_IMPORT destination.
+_CALL_TARGET_CONSTS = _CONSTS | frozenset({_OP.HLIL_IMPORT, _OP.HLIL_EXTERN_PTR})
 _CALLS = frozenset({_OP.HLIL_CALL, _OP.HLIL_TAILCALL})
 _VALUE_NODES = _LOADS | frozenset({_OP.HLIL_VAR})
 
@@ -250,7 +253,7 @@ def _callee_name(bv: Any, call: Any) -> str:
         return ""
     op = _safe_op(dest)
     try:
-        if op in _CONSTS:
+        if op in _CALL_TARGET_CONSTS:
             address = dest.constant
             getter = getattr(bv, "get_symbol_at", None) if bv is not None else None
             symbol = getter(address) if callable(getter) else None
@@ -268,8 +271,16 @@ def _callee_name(bv: Any, call: Any) -> str:
     return ""
 
 
-def _sink_kind(callee: str) -> Optional[str]:
+def _bare_callee(callee: str) -> str:
+    """A callee name without a ``@N`` decoration, leading underscores, or an import-slot ``__imp_`` prefix."""
     base = callee.split("@", 1)[0].lstrip("_")
+    if base.startswith("imp_"):
+        base = base[len("imp_"):].lstrip("_")
+    return base
+
+
+def _sink_kind(callee: str) -> Optional[str]:
+    base = _bare_callee(callee)
     if base in _OPEN_SINKS:
         return "open"
     if base in _COPY_SINKS:
@@ -307,6 +318,12 @@ class _Builder:
         self._base_root: Dict[str, str] = {}
         self._visited = 0
         self._truncated = False
+        self._depth_capped = False
+        self._sink_fanout_capped = False
+        self._guard_fanout_capped = False
+        self._dominated_capped = False
+        #: "at least N" notes for every IL-walk cap that dropped data (merged into the report).
+        self.notes: List[str] = []
 
     # -- variable bookkeeping ------------------------------------------------
 
@@ -336,7 +353,7 @@ class _Builder:
         if op is None:
             return
         if op in _CALLS:
-            callee = _callee_name(self.bv, stripped).lstrip("_")
+            callee = _bare_callee(_callee_name(self.bv, stripped))
             for needle, tag in _CARRIER_CALLS:
                 if needle in callee:
                     self._var_origin[name] = ("user", tag)
@@ -401,13 +418,14 @@ class _Builder:
             params = list(call.params)
         except Exception:
             params = []
-        recorded = 0
+        nodes: List[Any] = []
         for param in params:
-            for node in self._value_nodes_in(param):
-                self.sinks.append({"node": node, "kind": kind})
-                recorded += 1
-                if recorded >= MAX_FANOUT:
-                    return
+            nodes.extend(self._value_nodes_in(param))
+            if len(nodes) > MAX_FANOUT:
+                self._sink_fanout_capped = True
+                break
+        for node in nodes[:MAX_FANOUT]:
+            self.sinks.append({"node": node, "kind": kind})
 
     def _record_guard(self, instr: Any) -> None:
         condition = getattr(instr, "condition", None)
@@ -423,6 +441,10 @@ class _Builder:
                 branch_nodes.extend(self._value_nodes_in(branch))
         if not branch_nodes:
             return
+        if len(branch_nodes) > MAX_NODES:
+            self._dominated_capped = True
+        if len(on_nodes) > MAX_FANOUT:
+            self._guard_fanout_capped = True
         dominated = branch_nodes[:MAX_NODES]
         for on_node in on_nodes[:MAX_FANOUT]:
             self.guards.append({"on_node": on_node, "dominates": dominated})
@@ -451,7 +473,10 @@ class _Builder:
         stack = [(root, 0)]
         while stack:
             instr, depth = stack.pop()
-            if instr is None or not _is_instr(instr) or depth >= MAX_DEPTH:
+            if instr is None or not _is_instr(instr):
+                continue
+            if depth >= MAX_DEPTH:
+                self._depth_capped = True
                 continue
             self._visited += 1
             if self._visited > MAX_NODES:
@@ -510,8 +535,20 @@ class _Builder:
             "carriers": self.carriers,
         }
         if self._truncated:
-            log("warn", f"{function_label(self.func)}: the IL walk hit its node cap; results cover at least "
-                        f"{MAX_NODES} nodes")
+            self.notes.append(f"at least {MAX_NODES} IL nodes (the IL walk stopped at its node cap)")
+        if self._depth_capped:
+            self.notes.append(f"IL nested deeper than {MAX_DEPTH} levels was not walked")
+        if self._sink_fanout_capped:
+            self.notes.append(f"at least {MAX_FANOUT} value nodes in one sink call's parameters "
+                              f"(only the first {MAX_FANOUT} recorded)")
+        if self._guard_fanout_capped:
+            self.notes.append(f"at least {MAX_FANOUT} value nodes in one guard condition "
+                              f"(only the first {MAX_FANOUT} recorded)")
+        if self._dominated_capped:
+            self.notes.append(f"at least {MAX_NODES} value nodes under one guard (only the first {MAX_NODES} "
+                              f"recorded)")
+        for note in self.notes:
+            log("warn", f"{function_label(self.func)}: {note}")
         return record
 
 
@@ -538,5 +575,13 @@ def facts_for_function(bv: Any, func: Any) -> Dict[str, Any]:
 
 
 def analyze_hlil_function(bv: Any, func: Any) -> FindResult:
-    """Build the facts for ``func`` and run the core double-fetch detector."""
-    return analyze_function(facts_for_function(bv, func))
+    """Build the facts for ``func`` and run the core double-fetch detector.
+
+    Any IL-walk cap that dropped data is added to the result's notes and marks it truncated.
+    """
+    builder = _Builder(bv, func)
+    result = analyze_function(builder.build())
+    if builder.notes:
+        result.notes.extend(builder.notes)
+        result.truncated = True
+    return result

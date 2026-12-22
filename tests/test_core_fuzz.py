@@ -120,3 +120,22 @@ def test_random_strings_never_crash_the_parser():
         blob = "".join(rng.choice(alphabet) for _ in range(rng.randrange(40)))
         with pytest.raises(ParseError):
             parse_function(blob)
+
+
+def test_huge_and_long_origin_and_carrier_keys_raise_only_parse_error():
+    # Python-dict callers can pass int keys: wide ints (past the base-10 repr digit limit) and long
+    # strings must be rejected or accepted cleanly, never raise a plain ValueError.
+    rng = random.Random(0x4300)
+    keys = [1 << 14300, 1 << 16384, 1 << 16385, -(1 << 15000), 1 << 50000, "k" * 4096, "k" * 4097,
+            "x" * 100_000, 0x5000]
+    values = ["user", "kernel", "sideways", 5, {"origin": "user", "carrier": "mdl"}]
+    for _ in range(ITERATIONS // 5):
+        record = {"mem_accesses": [{"node": 1, "base": "p", "offset": 0}, {"node": 2, "base": "p", "offset": 0}]}
+        if rng.random() < 0.5:
+            record["base_origin"] = {rng.choice(keys): rng.choice(values)}
+        else:
+            record["carriers"] = {rng.choice(keys): rng.choice(["mdl", 5, None])}
+        try:
+            analyze_function(record)
+        except ParseError:
+            continue

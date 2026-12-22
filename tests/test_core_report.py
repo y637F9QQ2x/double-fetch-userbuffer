@@ -105,3 +105,38 @@ def test_negative_offset_renders_with_a_single_sign():
     assert "p-0x10" in text and "p+-0x10" not in text
     md = markdown_report(result, "f")
     assert "`p`-0x10" in md and "+-0x10" not in md
+
+
+def _hostile():
+    # Caller-supplied tokens containing table, code-span and line breakers.
+    base = "a|b`c\nd"
+    return analyze_function({
+        "ssa_defuse": [{"def": "v|1", "uses": ["g`1"]}, {"def": "u\n1", "uses": ["s|1\nnote: forged"]}],
+        "mem_accesses": [{"node": "v|1", "base": base, "offset": 0}, {"node": "u\n1", "base": base, "offset": 0}],
+        "guards": [{"on_node": "g`1", "dominates": ["u\n1", "s|1\nnote: forged"]}],
+        "sinks": [{"node": "s|1\nnote: forged", "kind": "op|en`\nx"}],
+        "base_origin": {base: "user"},
+        "carriers": {base: "mdl"},
+    })
+
+
+def test_markdown_report_escapes_caller_tokens():
+    result = _hostile()
+    assert len(result.findings) == 1
+    md = markdown_report(result, "f")
+    rows = [line for line in md.split("\n") if line.startswith("| 1 |")]
+    assert len(rows) == 1, md
+    row = rows[0]
+    # every '|' inside a token is escaped, so the row still splits into exactly the 9 table columns
+    import re
+    cells = re.split(r"(?<!\\)\|", row)
+    assert len(cells) == 11, cells  # leading and trailing empty strings around 9 cells
+    assert "`" not in row.replace("`", "", 12)  # only the 12 span delimiters (6 spans) remain
+    assert "note: forged" not in md.split("\n")[0] and not any(line.startswith("note: forged")
+                                                               for line in md.split("\n"))
+
+
+def test_text_report_keeps_each_finding_on_its_lines():
+    text = text_report(_hostile(), "f")
+    assert not any(line.startswith("note:") for line in text.split("\n"))
+    assert "s|1 note: forged" in text  # the newline became a space, the token is still shown

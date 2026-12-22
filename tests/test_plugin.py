@@ -132,3 +132,140 @@ def test_commands_run_through_the_wrappers(registered, bn):
     bv, func = _cve_function()
     out = commands["User-Buffer Double-Fetch Finder\\Find Double Fetches in This Function"].action(bv, func)
     assert out is not None
+
+
+# -- single-function analysis runs off the UI thread -----------------------------------------
+
+
+def test_this_function_runs_in_a_cancellable_background_task(registered, bn, monkeypatch):
+    started = []
+    original = plugin._FunctionTask.start
+
+    def record_start(self):
+        started.append(self)
+        original(self)
+
+    monkeypatch.setattr(plugin._FunctionTask, "start", record_start)
+    bn.UI_ENABLED = True
+    bv, func = _cve_function()
+    result = plugin.cmd_this_function(bv, func)
+    assert issubclass(plugin._FunctionTask, bn.BackgroundTaskThread)
+    assert len(started) == 1 and started[0].can_cancel is True
+    assert result is started[0].result and result.findings
+    assert bv.reports
+
+
+def test_this_function_reports_only_when_the_task_runs(registered, bn, monkeypatch):
+    # An asynchronous host: start() returns before run(); nothing is analyzed on the calling thread.
+    pending = []
+    calls = []
+    real = adapter.analyze_hlil_function
+    monkeypatch.setattr(plugin._FunctionTask, "start", lambda self: pending.append(self))
+    monkeypatch.setattr(adapter, "analyze_hlil_function", lambda *args: calls.append(args) or real(*args))
+    bn.UI_ENABLED = True
+    bv, func = _cve_function()
+    assert plugin.cmd_this_function(bv, func) is None
+    assert calls == [] and not bv.reports and len(pending) == 1
+    pending[0].run()
+    assert len(calls) == 1
+    assert pending[0].result is not None and pending[0].result.findings
+    assert bv.reports
+
+
+def test_cancelled_function_task_shows_no_report(registered, bn):
+    bn.UI_ENABLED = True
+    bv, func = _cve_function()
+    task = plugin._FunctionTask(bv, func)
+    task.cancel()
+    task.run()
+    assert task.result is None and not bv.reports
+    assert any(level == "warn" and "cancelled" in text for level, text, _ in bn.LOG)
+
+
+def test_function_task_failure_is_logged_and_shown(registered, bn, monkeypatch):
+    bn.UI_ENABLED = True
+
+    def boom(*args):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(adapter, "analyze_hlil_function", boom)
+    bv, func = _cve_function()
+    assert plugin.cmd_this_function(bv, func) is None
+    assert any(level == "error" and "kaboom" in text for level, text, _ in bn.LOG)
+    assert bn.MESSAGES and bn.MESSAGES[-1][3] == bn.MessageBoxIcon.ErrorIcon
+
+
+# -- whole-view scan reports what it could not analyze and the function cap ------------------
+
+
+def _scan_view_with_problems(monkeypatch):
+    bv, _ = _cve_function()
+    _cve_function(bv=bv, name="second_fn")
+    broken = H.function(bv, start=0x2000, name="broken_fn")
+    no_il = H.function(bv, start=0x3000, name="no_il_fn")
+    no_il._hlil = None
+    real = adapter.analyze_hlil_function
+
+    def analyze(view, func):
+        if func is broken:
+            raise RuntimeError("cannot load IL")
+        return real(view, func)
+
+    monkeypatch.setattr(adapter, "analyze_hlil_function", analyze)
+    return bv
+
+
+def test_scan_reports_failed_and_hlil_less_functions(registered, bn, monkeypatch):
+    bn.UI_ENABLED = True
+    bv = _scan_view_with_problems(monkeypatch)
+    task = plugin.cmd_scan_view(bv)
+    assert task.completed and len(task.results) == 2
+    title, markdown, plaintext = bv.reports[-1]
+    for text in (markdown, plaintext):
+        assert "1 function(s) could not be analyzed" in text
+        assert "1 function(s) had no High Level IL" in text
+    assert any(level == "warn" and "could not be analyzed" in text for level, text, _ in bn.LOG)
+
+
+def test_scan_cap_is_stated_in_the_report(registered, bn, monkeypatch):
+    bn.UI_ENABLED = True
+    bv, _ = _cve_function()
+    _cve_function(bv=bv, name="second_fn")
+    H.function(bv, start=0x2000, name="third_fn")
+    bn.Settings.values["double_fetch_userbuffer.maxFunctions"] = 1
+    task = plugin.cmd_scan_view(bv)
+    _, markdown, plaintext = bv.reports[-1]
+    for text in (markdown, plaintext):
+        assert "stopped at the function cap (1): 1 of 3 functions scanned, 2 not scanned" in text
+    warns = [text for level, text, _ in bn.LOG if level == "warn"]
+    assert any("1 of 3 functions scanned" in text for text in warns)
+    assert not any("at least 3 functions exist" in text for text in warns)
+
+
+def test_scan_without_hits_states_the_cap_and_failures(registered, bn, monkeypatch):
+    bn.UI_ENABLED = True
+    bv = H.view()
+    H.function(bv, start=0x1000, name="empty1")
+    broken = H.function(bv, start=0x2000, name="broken")
+    H.function(bv, start=0x3000, name="empty3")
+    real = adapter.analyze_hlil_function
+
+    def analyze(view, func):
+        if func is broken:
+            raise RuntimeError("cannot load IL")
+        return real(view, func)
+
+    monkeypatch.setattr(adapter, "analyze_hlil_function", analyze)
+    bn.Settings.values["double_fetch_userbuffer.maxFunctions"] = 2
+    task = plugin.cmd_scan_view(bv)
+    assert task.results == []
+    message = bn.MESSAGES[-1][1]
+    assert "No user-buffer double fetch found across 2 function(s)." in message
+    assert "stopped at the function cap (2): 2 of 3 functions scanned, 1 not scanned" in message
+    assert "1 function(s) could not be analyzed" in message
+
+
+def test_scan_notes_are_logged_without_ui(registered, bn, monkeypatch):
+    bv = _scan_view_with_problems(monkeypatch)
+    plugin.cmd_scan_view(bv)
+    assert any("scan note: 1 function(s) had no High Level IL" in text for _, text, _ in bn.LOG)
