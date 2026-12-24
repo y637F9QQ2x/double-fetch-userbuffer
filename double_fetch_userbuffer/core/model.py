@@ -1,7 +1,7 @@
 """Typed, bounded facts parsed from a supplied Binary Ninja analysis record.
 
-The core never derives analysis from raw bytes.  A caller (the research
-project's Binary Ninja MCP, or this plugin's own adapter) supplies a plain
+The core never derives analysis from raw bytes.  A caller (another program
+such as bn-orchestrator-mcp, or this plugin's own adapter) supplies a plain
 ``dict`` of structured facts about one function; :func:`parse_function` turns it
 into the immutable records the detector works over, rejecting anything
 malformed with :class:`~.errors.ParseError` and refusing oversized input before

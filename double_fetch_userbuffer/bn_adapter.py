@@ -9,8 +9,7 @@ orchestrator tool ``double_fetch_userbuffer`` consumes, so the same facts drive
 both the Binary Ninja command and the headless workflow.
 
 The High Level IL walk is bounded (depth and node caps) and never recurses in
-Python; a value supplied by the caller's own Binary Ninja MCP deep verbs is
-preferred when present.
+Python.
 """
 
 from __future__ import annotations
