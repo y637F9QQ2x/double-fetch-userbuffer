@@ -1,9 +1,9 @@
 """Binary Ninja glue: turn a function's High Level IL into the core's fact record.
 
 This module and ``plugin.py`` are the only ones that import ``binaryninja``.
-Everything here only COLLECTS facts from Binary Ninja objects - which pointer a
+Everything here only collects facts from Binary Ninja objects (which pointer a
 load dereferences, which branch condition checks which value, which call is a
-sink, where a pointer comes from - and hands a plain ``dict`` to the pure core,
+sink, where a pointer comes from) and hands a plain ``dict`` to the pure core,
 which makes every decision.  The dict is exactly the ``func`` record the
 orchestrator tool ``double_fetch_userbuffer`` consumes, so the same facts drive
 both the Binary Ninja command and the headless workflow.

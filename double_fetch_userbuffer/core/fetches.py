@@ -3,24 +3,24 @@
 For every memory address read at least twice (established by :mod:`.addrid`),
 this module looks for the (validate-load, use-load, intervening-guard) shape:
 
-* a guard whose condition is derived from the FIRST load's value
-  (``connected(guard.on_node, validate_load.node)``),
-* which DOMINATES the SECOND load (``use_load.node in guard.dominates``),
-* and the SECOND load feeds a sink such as an open, a length or a copy
+* a guard's condition is derived from the first load's value
+  (``connected(guard.on_node, validate_load.node)``);
+* the guard dominates the second load (``use_load.node in guard.dominates``);
+* the second load feeds a sink: an open, an allocation size or a copy
   (``connected(sink.node, use_load.node)``).
 
 The base-pointer origin and the carrier taxonomy from :mod:`.carrier` rank each
-finding; a value whose carrier is a private kernel copy (the CVE-2025-55680
-fix shape) ranks lowest.
+finding; a user value whose carrier is a private kernel copy (the CVE-2025-55680
+fix shape) ranks below every user-mutable or unrecognized carrier.
 
 Total work is bounded independently of the product of the Limits caps: guards
 and sinks are matched through O(1) lookup tables keyed on value identity (not a
 linear scan per read pair), only guards and sinks that can reach an address read
 twice are indexed, findings are collected into rank buckets each capped as they
 are produced (not after the fact), and the whole search stops once every rank
-bucket is full or a total read-pair budget is reached.  Every cap reports "at
-least N" when it is hit, so nothing is dropped silently and no input can make
-the analysis hang or exhaust memory.
+bucket is full or a total read-pair budget is reached.  A cap that is hit adds
+an "at least N" note to the result, and together the caps bound the time and
+memory any input can use.
 """
 
 from __future__ import annotations

@@ -2,7 +2,7 @@
 
 The report lists each (validate-load, use-load, guard) triple with its carrier,
 base-pointer origin and sink kind, puts the user-mapped carriers first, and
-prints every cap as "at least N" so nothing is silently dropped.
+prints each cap that was hit as an "at least N" note.
 """
 
 from __future__ import annotations
